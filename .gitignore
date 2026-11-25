@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+history.jsonl
+events.jsonl
+server.log
+server.py.bak

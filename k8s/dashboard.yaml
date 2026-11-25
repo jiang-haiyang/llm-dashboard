@@ -1,0 +1,296 @@
+# vLLM pod dashboard on Kubernetes — mirrors the local ~/vllm_dashboard deployment.
+# python:3.12-slim + server.py from ConfigMap; kubectl is fetched at startup
+# (version-matched to the cluster) so the collector can reach pods/nodes/exec.
+#
+# apply:  kubectl apply -f dashboard.yaml
+# history persists on the PVC at /data/history.jsonl
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-dashboard
+  namespace: xresearch
+---
+# nodes + node metrics are cluster-scoped; the rest stays in xresearch
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vllm-dashboard-node-read
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vllm-dashboard-node-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vllm-dashboard-node-read
+subjects:
+  - kind: ServiceAccount
+    name: vllm-dashboard
+    namespace: xresearch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vllm-dashboard-pod-read
+  namespace: xresearch
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vllm-dashboard-pod-read
+  namespace: xresearch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vllm-dashboard-pod-read
+subjects:
+  - kind: ServiceAccount
+    name: vllm-dashboard
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vllm-dashboard-history
+  namespace: xresearch
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi
+---
+# server.py is large (~30 KB) — mounted read-only rather than baked into an image.
+# Refresh after editing server.py:
+#   kubectl create configmap vllm-dashboard-code -n xresearch \
+#     --from-file=server.py=../server.py --dry-run=client -o yaml | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-dashboard-entry
+  namespace: xresearch
+data:
+  get-kubectl.py: |
+    # python:3.12-slim ships without curl — download kubectl via stdlib.
+    # Match the cluster minor version (rke2 v1.34.3) so `kubectl top` /
+    # jsonpath behave; falls back to the published stable channel.
+    import os, urllib.request
+
+    def get(url):
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.read()
+
+    ver = os.environ.get("KUBECTL_VERSION", "v1.34.3")
+    try:
+        blob = get(f"https://dl.k8s.io/release/{ver}/bin/linux/amd64/kubectl")
+    except Exception:
+        ver = get("https://dl.k8s.io/release/stable.txt").decode().strip()
+        blob = get(f"https://dl.k8s.io/release/{ver}/bin/linux/amd64/kubectl")
+    path = "/usr/local/bin/kubectl"
+    with open(path, "wb") as f:
+        f.write(blob)
+    os.chmod(path, 0o755)
+    print(f"installed kubectl {ver} ({len(blob)} bytes)", flush=True)
+  entrypoint.sh: |
+    #!/bin/sh
+    set -e
+    if ! command -v kubectl >/dev/null 2>&1; then
+      python3 /entry/get-kubectl.py
+    fi
+    exec "$@"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-dashboard
+  namespace: xresearch
+  labels:
+    app: vllm-dashboard
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # RWO volume — never run two pods
+  selector:
+    matchLabels:
+      app: vllm-dashboard
+  template:
+    metadata:
+      labels:
+        app: vllm-dashboard
+    spec:
+      serviceAccountName: vllm-dashboard
+      containers:
+        - name: dashboard
+          image: python:3.12-slim
+          command: ["/bin/sh", "/entry/entrypoint.sh"]
+          args:
+            - python3
+            - /code/server.py
+            # Primary (only) target = "whichever dsv41-stage* pod is
+            # actually running right now". Qwen3.8-Flash-Next on wk5 was
+            # scaled to 0 to free its 4 GPUs for this DeepSeek V4.1 bring-up
+            # campaign (see ../../deepseek v4.1 flash nvfp4/
+            # experiments/LEDGER.md) -- the unrelated qwen38-flash-wk3 pod
+            # still serving lives on a different node (wk3) and is out of
+            # scope here.
+            #
+            # Originally this pinned 3 named --extra-target entries
+            # (stage0/stage1/stage1b). Dropped 2026-09-25: the deployment
+            # session runs a fast parameter sweep (stage1-c2, -c4-mem089,
+            # -ctx200k, -megamoe, -dspark-r2, ... 18+ Services seen in one
+            # day, a new one every 20min-few hours) that a static tab list
+            # can never keep up with -- every fixed name goes stale within
+            # hours and shows a misleading "no pod found" once the sweep
+            # moves on, while the actually-running variant shows nowhere.
+            # A --pod-pattern substring match finds whichever dsv41-* pod
+            # actually exists (there's ever only one serving instance at a
+            # time -- see SUPERVISION/safety notes: DeepSeek instances are
+            # never run two at once), and server.py resolves both the
+            # vLLM/model URL (pod's own IP, fixed port 8010) and the node
+            # (pod's own .spec.nodeName) from whatever pod is actually found,
+            # rather than from static flags here -- so no manual edit is
+            # needed for the sweep's next variant name, and none was needed
+            # either when the whole campaign relocated wk5 -> wk2 on
+            # 2026-10-01 after wk5 went NotReady (--node/--url below are only
+            # the last-known-good fallback shown while no pod is found at
+            # all). Pattern widened from "dsv41-stage" to "dsv41-" on the
+            # same date since the wk2 pod is named "dsv41-ram-wk2" (breaks
+            # the "stage*" naming assumption) -- get_pod_name() now also
+            # restricts pattern matches to Running pods so this broader
+            # prefix can't accidentally lock onto a long-Completed one-off
+            # Job pod from the same project (checkpoint-download,
+            # image-inspect/import). The pod's own dsv41.xresearch.ai/name
+            # label is surfaced in the page subtitle so you can see exactly
+            # which variant/node is live.
+            #
+            # 2026-11-10: this args list had drifted from the live Deployment (it was
+            # edited in-cluster without writing back). Re-synced from the live args;
+            # the only intended change is the DeepSeek tab's fallback node wk2 -> wk4
+            # (the Strata pod strata-dsv41-wk4 now serves it; "dsv41-" is a substring
+            # match so it is found without other edits). Tab order = live order.
+            - --pod-label
+            - vllm.xresearch.ai/name=qwen38-flash-wk3
+            - --namespace
+            - xresearch
+            - --node
+            - wk3
+            - --url
+            - http://vllm-qwen38-flash-wk3:8000
+            - --name
+            - qwen38-flash-next
+            - --extra-target
+            - name=glm53-flash,label=vllm.xresearch.ai/name=glm53-flash-wk2,url=http://vllm-glm53-flash-wk2:8000,node=wk2
+            - --extra-target
+            - name=rh-qwen38-27b-wk4,pattern=research-harness-experiment-wk4,ns=default,url=http://rhx-wk4.default.svc.cluster.local:8021,node=wk4
+            # 2026-11-12: auto-discovery. Every 15s the dashboard lists pods in xresearch and
+            # keeps one tab per LLM-serving pod (engine answers /metrics or /v1/models, or a GPU pod
+            # whose image/command names vllm/sglang/llama-server/...). New deployments appear, retired
+            # ones are dropped 30 min after their pod disappears, and pod/model/engine changes are
+            # logged in the "Changes" panel -- no more editing this args list per deployment. The
+            # static --extra-target entries above/below keep working and win over discovery (a pod a
+            # static target already tracks is not duplicated). Once discovery is confirmed live, the
+            # static entries that only show "no pod found" can simply be deleted.
+            # Per-pod overrides (pod labels): llm-dashboard.xresearch.ai/ignore=true | /port=<n> | /name=<tab>
+            - --discover
+            - --discover-namespace
+            - xresearch
+            - --port
+            - "17778"
+            - --title
+            - Cluster LLM Dashboard
+            - --history-file
+            - /data/history.jsonl
+            # DeepSeek V4.1 Flash 1017: SGLang on wk2 earlier, Strata on wk5 11/09, Strata on wk4
+            # 11/10, llama.cpp (2.25bpw GGUF) on wk4 since 11/11. The pattern was "dsv41-" until
+            # 11-11; it now names the llama.cpp Deployment because the wk5 vLLM dev pod
+            # (dsv41-vllm-gguf-wk5-dev) also matches "dsv41-". node= is only the fallback.
+            - --extra-target
+            - name=deepseek-v41-flash-1017,pattern=llamacpp-dsv41-wk4,ns=xresearch,url=http://dsv41-flash-1017-wk2:8010,node=wk4
+            # 11-11 08:55 wk4 llama.cpp scaled to 0 (owner freed wk4), so the tab above shows no pod.
+            # wk5: vLLM with 2.25bpw GGUF experts (own plugin) in the dev pod, port 8010, no Service
+            # (the collector rewrites url to the pod IP, only the port matters). Not behind 30757.
+            - --extra-target
+            - name=dsv41-wk5-vllm-gguf,label=dsv41.xresearch.ai/name=vllm-gguf-wk5-dev,ns=xresearch,url=http://dsv41-vllm-gguf-wk5-dev:8010,node=wk5
+          env:
+            # Lets the collector authenticate to /v1/models on targets that gate it
+            # behind --api-key (all dsv41-stage* pods do; /metrics itself does not
+            # need this -- verified directly, see deepseek v4.1 flash nvfp4/
+            # configs/PATCHES.md §4). Sourced from a Secret, never hardcoded here.
+            # `optional: true` so a missing/deleted Secret degrades gracefully
+            # (server.py already treats an unset value as "no key available") rather
+            # than blocking the dashboard pod from starting.
+            - name: DSV41_METRICS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dsv41-metrics-api-key
+                  key: api-key
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 17778
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/status
+              port: 17778
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: code
+              mountPath: /code
+              readOnly: true
+            - name: entry
+              mountPath: /entry
+              readOnly: true
+            - name: history
+              mountPath: /data
+      volumes:
+        - name: code
+          configMap:
+            name: vllm-dashboard-code
+        - name: entry
+          configMap:
+            name: vllm-dashboard-entry
+        - name: history
+          persistentVolumeClaim:
+            claimName: vllm-dashboard-history
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-dashboard
+  namespace: xresearch
+  labels:
+    app: vllm-dashboard
+spec:
+  type: LoadBalancer
+  selector:
+    app: vllm-dashboard
+  ports:
+    - name: http
+      port: 17778
+      targetPort: 17778
